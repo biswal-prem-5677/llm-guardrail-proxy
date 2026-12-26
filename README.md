@@ -11,6 +11,8 @@ messages, and returns HTTP 400 with matching pattern names when it blocks an
 injection. For clean requests it redacts email addresses, formatted phone
 numbers, and common API-key formats in message content before forwarding the
 request. With no `OPENAI_API_KEY`, it returns a mock OpenAI-style completion.
+Requests with `"stream": true` get server-sent events, relayed as they arrive.
+Responses, streamed or not, are not redacted.
 
 Every chat request records its safety status (`clean`, `blocked`, or `invalid`),
 reason, model, and timestamp in SQLite. Prompt content and credentials are not

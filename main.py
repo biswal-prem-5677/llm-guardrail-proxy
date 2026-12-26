@@ -5,13 +5,14 @@ import sqlite3
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as URLRequest
 from urllib.request import urlopen
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from guardrails import detect_prompt_injection, redact_pii
@@ -100,23 +101,22 @@ def _mock_completion(model: str) -> dict[str, Any]:
     }
 
 
-def _forward_completion(payload: dict[str, Any], api_key: str) -> dict[str, Any]:
+def _open_upstream(payload: dict[str, Any], api_key: str) -> Any:
     base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-    upstream_request = URLRequest(
-        f"{base_url}/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
     try:
-        with urlopen(
+        upstream_request = URLRequest(
+            f"{base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        return urlopen(
             upstream_request,
             timeout=float(os.getenv("OPENAI_TIMEOUT_SECONDS", "30")),
-        ) as response:
-            result = json.loads(response.read())
+        )
     except HTTPError as error:
         raise HTTPException(
             status_code=502,
@@ -127,12 +127,43 @@ def _forward_completion(payload: dict[str, Any], api_key: str) -> dict[str, Any]
             status_code=502,
             detail="OpenAI-compatible endpoint request failed.",
         ) from error
+
+
+def _forward_completion(payload: dict[str, Any], api_key: str) -> dict[str, Any]:
+    try:
+        with _open_upstream(payload, api_key) as response:
+            result = json.loads(response.read())
+    except (OSError, ValueError) as error:
+        raise HTTPException(
+            status_code=502,
+            detail="OpenAI-compatible endpoint request failed.",
+        ) from error
     if not isinstance(result, dict):
         raise HTTPException(
             status_code=502,
             detail="OpenAI-compatible endpoint returned an invalid response.",
         )
     return result
+
+
+def _relay_stream(response: Any) -> Iterator[bytes]:
+    """Pass server-sent events through as they arrive."""
+    with response:
+        while chunk := response.read1(65536):
+            yield chunk
+
+
+def _mock_stream(model: str) -> Iterator[str]:
+    completion = _mock_completion(model)
+    content = completion["choices"][0]["message"]["content"]
+    for delta, finish_reason in (({"role": "assistant", "content": content}, None), ({}, "stop")):
+        chunk = {
+            **completion,
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        }
+        yield f"data: {json.dumps(chunk)}\n\n"
+    yield "data: [DONE]\n\n"
 
 
 @app.get("/health")
@@ -150,8 +181,8 @@ async def analyze(request: AnalyzeRequest) -> AnalyzeResponse:
     )
 
 
-@app.post("/v1/chat/completions")
-async def chat_completions(request: Request) -> dict[str, Any]:
+@app.post("/v1/chat/completions", response_model=None)
+async def chat_completions(request: Request) -> dict[str, Any] | StreamingResponse:
     try:
         payload = await request.json()
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -208,6 +239,13 @@ async def chat_completions(request: Request) -> dict[str, Any]:
     _log_safety_status("clean", model=model)
 
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if sanitized_payload.get("stream") is True:
+        if not api_key:
+            events = _mock_stream(model)
+        else:
+            response = await asyncio.to_thread(_open_upstream, sanitized_payload, api_key)
+            events = _relay_stream(response)
+        return StreamingResponse(events, media_type="text/event-stream")
     if not api_key:
         return _mock_completion(model)
     return await asyncio.to_thread(_forward_completion, sanitized_payload, api_key)
